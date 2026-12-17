@@ -1,4 +1,7 @@
 import ctypes
+import os
+import subprocess
+import sys
 from utils.file_utils import get_file_path
 from utils.log_config import logger
 
@@ -37,12 +40,29 @@ def bring_to_front(app_name: str):
     U32DLL.SetForegroundWindow(hwnd)
 
 
+_source_version = None
+
+
 def get_application_version():
-        version_str = "vx.x.x.alpha"
+    """The version from the ``__version__`` file release builds include; when running from source (no such
+    file) the git tag of the checkout, marked "(from source)"."""
+    global _source_version
+    try:
+        with open(get_file_path('__version__'), 'r') as file:
+            return file.read().strip()
+    except OSError:
+        if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+            logger.exception("Failed to read version file")     # a release build should always have it
+            return "vx.x.x.alpha"
+    if _source_version is None:
+        _source_version = "development version"
         try:
-            with open(get_file_path('__version__'), 'r') as file:
-                version_str = file.read().strip()
-        except Exception as e:
-            logger.exception("Failed to read version file")
-        finally:
-            return version_str
+            here = os.path.dirname(os.path.abspath(__file__))
+            tag = subprocess.run(["git", "describe", "--tags", "--always"], cwd=here, capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+            if tag:
+                _source_version = f"{tag} (from source)"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        logger.info(f"Running from source: version {_source_version}")
+    return _source_version

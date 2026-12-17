@@ -693,6 +693,39 @@ def test_misheard_drug_names_are_underlined_and_can_be_fixed(root, workspace):
     assert workspace.note.flags() == []
 
 
+def test_note_details_not_in_the_visit_are_highlighted(root, workspace):
+    from services.medical_vocab import DrugLexicon
+    from services import note_support
+    lexicon = DrugLexicon.load()
+    workspace.actions["find_note_flags"] = lambda text, sources, extra=(): [
+        (s, e, t, note_support.describe((s, e, t, w)))
+        for s, e, t, w in note_support.find_unsupported(text, sources, lexicon, extra)]
+    type_into(root, workspace.transcript, "Doctor: Any medications? Patient: Metformin 500 milligrams every "
+                                          "morning for my diabetes. Doctor: Your blood pressure is one forty over "
+                                          "ninety. I will see you next week.")
+    workspace.transcript.flush_change()
+    workspace.apply_note(workspace.current.id, "Plan:\nMetformin 500 mg daily. BP 140/90.\nStart lisinopril 10 mg.")
+    pump(root, 1.2)
+    flags = workspace.note.flags()
+    assert [f[2] for f in flags] == ["lisinopril", "10 mg"]
+    assert all(f[4] == "unsupported" for f in flags)
+    assert workspace.note.text.tag_ranges("unsupported") and not workspace.note.text.tag_ranges("flag")
+    items = workspace.note.flag_items(0)
+    assert items[0]["label"] == "The drug “lisinopril” is not in the transcript or Context"
+    # The visit mentions it after all: adding it to the Context clears the highlight
+    workspace.show_tab("context")
+    type_into(root, workspace.context, "Medications: lisinopril 10 mg daily.")
+    pump(root, 1.2)
+    assert workspace.note.flags() == []
+    # "is right" keeps a detail from being highlighted again in this session
+    workspace.apply_note(workspace.current.id, "Plan:\nMetformin 500 mg daily. Recheck in 6 weeks.")
+    pump(root, 1.2)
+    assert [f[2] for f in workspace.note.flags()] == ["6 weeks"]
+    ignore = next(i for i in workspace.note.flag_items(0) if i and i["label"].endswith("is right"))
+    ignore["command"]()
+    assert workspace.note.flags() == []
+
+
 def test_note_missing_a_negative_offers_to_add_it(root, workspace):
     type_into(root, workspace.transcript, "Any chest pain? No. Any fever? No. Cough? Yes, for two weeks.")
     workspace.transcript.flush_change()

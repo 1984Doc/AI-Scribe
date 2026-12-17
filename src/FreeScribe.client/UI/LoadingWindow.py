@@ -91,6 +91,11 @@ class LoadingWindow:
         try:
             logger.debug("Building LoadingWindow UI")
             self.popup = tk.Toplevel(self.parent)
+            # While the user works in another program (their EMR), stay out of sight: the window is
+            # shown when they come back to FreeScribe instead of appearing over what they are doing.
+            self._waiting_for_focus = bool(self.parent) and not self._app_is_active()
+            if self._waiting_for_focus:
+                self.popup.withdraw()
             self.popup.title(self.title)
             self.popup.configure(bg=Palette.BG)
             # Works on every platform (a bare .ico is not accepted on Linux)
@@ -145,9 +150,11 @@ class LoadingWindow:
                 )
                 self.popup.geometry(f"+{max(0, x)}+{max(0, y)}")
                 self.popup.transient(self.parent)
-                
-                # Disable the parent window
-                UI.Helpers.disable_parent_window(self.parent, self.popup)
+
+                if self._waiting_for_focus:
+                    self._focus_binding = self.parent.bind("<FocusIn>", self._show_when_back, add="+")
+                else:
+                    self._block_parent()
 
             # Not Resizable
             self.popup.resizable(False, False)
@@ -164,6 +171,47 @@ class LoadingWindow:
             if self.parent:
                 UI.Helpers.enable_parent_window(self.parent, self.popup)
             raise
+
+    def _app_is_active(self):
+        """Whether one of FreeScribe's windows has the keyboard focus (False while another program does)."""
+        try:
+            return self.parent.focus_displayof() is not None
+        except (tk.TclError, KeyError, AttributeError):
+            return True
+
+    def _block_parent(self):
+        """Disable the main window while this one is open. It stays above FreeScribe (it is a transient)
+        but not above other programs, so switching to the EMR is not covered by it."""
+        UI.Helpers.disable_parent_window(self.parent, self.popup)
+        try:
+            self.popup.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def _show_when_back(self, event=None):
+        """The user came back to FreeScribe: show the window and block the main one as usual."""
+        if not self._waiting_for_focus or self._destroyed:
+            return
+        self._waiting_for_focus = False
+        self._unbind_focus()
+        try:
+            self.popup.deiconify()
+            self._block_parent()
+        except tk.TclError:
+            pass
+
+    def _unbind_focus(self):
+        binding = getattr(self, "_focus_binding", None)
+        if binding:
+            self._focus_binding = None
+            try:
+                # Remove only this handler (unbind with an id would drop the window's others too)
+                script = self.parent.bind("<FocusIn>")
+                kept = "\n".join(line for line in script.split("\n") if binding not in line)
+                self.parent.bind("<FocusIn>", kept)
+                self.parent.deletecommand(binding)
+            except tk.TclError:
+                pass
 
     def set_text(self, text):
         """Change the message shown in the window. Safe to call from any thread."""
@@ -212,7 +260,8 @@ class LoadingWindow:
                 self.popup.after_cancel(self._close_job)
                 self._close_job = None
             self.progress.stop()
-            if self.parent:
+            self._unbind_focus()
+            if self.parent and not getattr(self, "_waiting_for_focus", False):
                 UI.Helpers.enable_parent_window(self.parent, self.popup)
             self.popup.destroy()
         except tk.TclError:

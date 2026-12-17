@@ -185,3 +185,18 @@ def test_dictate_from_the_start_screen(root, workspace):
     workspace.toggle_dictation()
     assert run_until(root, lambda: not workspace.voice.active)
     assert workspace.dictate_button.winfo_ismapped() and workspace.dictate_button.text in ("Dictate", "")
+
+
+def test_stopping_is_immediate_and_drops_words_not_typed(root):
+    text = tk.Text(root)
+    voice = voice_for(root, ["rest for a week", "ibuprofen as needed"])
+    said, states = [], []
+    voice.start(text, on_done=said.append, on_state=states.append)
+    assert run_until(root, lambda: "week" in text.get("1.0", "end-1c"))
+    voice.stop()                               # the second phrase is still being said
+    assert not voice.active and states[-1] == "idle" and said
+    for _ in range(150):                       # nothing more is typed afterwards
+        root.update()
+        time.sleep(0.01)
+    assert "ibuprofen" not in text.get("1.0", "end-1c")
+    text.destroy()

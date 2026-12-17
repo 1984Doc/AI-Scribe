@@ -79,6 +79,9 @@ class FormFillWindow:
         self.window.bind("<Escape>", lambda e: self.close())
 
         self._build()
+        # Lay the window out now: while the app is busy (just after filling the form) the layout otherwise
+        # waits, and the "Talk to fill" panel and the notice show cut off or empty for several seconds
+        self.window.update_idletasks()
         self.window.focus_set()
 
     # ------------------------------------------------------------------ layout
@@ -105,6 +108,7 @@ class FormFillWindow:
         self.notice_label = notice_label = tk.Label(notice, bg=Palette.WARNING_SOFT, fg=Palette.TEXT,
                                                     justify="left", anchor="w", font=Theme.font("small"),
                                                     text=self._notice_text(filled, asked))
+        notice_label.configure(wraplength=Theme.px(780) - 2 * pad - Theme.px(28))   # right from the start
         notice_label.pack(fill="x", padx=Theme.px(12), pady=Theme.px(8))
         notice.bind("<Configure>", lambda e: notice_label.configure(wraplength=max(100, e.width - Theme.px(28))))
 
@@ -299,6 +303,7 @@ class TalkPanel:
                  font=Theme.font("medium", "semibold")).pack(fill="x")
         hint = tk.Label(inner, text=self.HINT, bg=bg, fg=Palette.TEXT_MUTED, anchor="w", justify="left",
                         font=Theme.font("small"))
+        hint.configure(wraplength=Theme.px(780 - 44 - 28))      # the window's width, right from the start
         hint.pack(fill="x", pady=(Theme.px(2), Theme.px(8)))
         inner.bind("<Configure>", lambda e: hint.configure(wraplength=max(100, e.width)))
 

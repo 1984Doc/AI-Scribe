@@ -41,4 +41,6 @@ freescribe.log
 freescribe.log
 # Runtime data created next to the client when run from source
 note_styles.json
+text_shortcuts.json
+activity_log.txt
 ui_state.json

@@ -7,8 +7,10 @@ transcribed and the text is handed on as the next *piece*. Pieces are numbered
 so a caller that polls (the browser extension) can ask for "everything after
 piece n".
 
-Spoken "new line" and "new paragraph" become line breaks. Audio stays in memory
-and is never written to disk.
+Spoken punctuation and layout ("period", "comma", "new paragraph", "next bullet"
+...) are typed as marks: see services/spoken_commands.py. With ``spoken_only``
+the speech-to-text's own full stops are dropped: a sentence ends where "period" is said.
+Audio stays in memory and is never written to disk.
 
 Optionally the whole text is tidied by the AI when you stop (punctuation,
 sentence breaks, obvious speech-recognition errors): see :func:`tidy_prompt`
@@ -27,6 +29,8 @@ import time
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+
+from services import spoken_commands as commands
 
 CHUNK = 512
 RATE = 16000
@@ -48,23 +52,26 @@ def rms_silent(samples: np.ndarray, threshold: float = 0.012) -> bool:
     return float(np.sqrt(np.mean(samples ** 2))) < threshold
 
 
-_NEW_PARAGRAPH = re.compile(r"[\s,.;:]*\b(?:new|next) paragraph\b[\s,.;:]*", re.IGNORECASE)
-_NEW_LINE = re.compile(r"[\s,.;:]*\b(?:new|next) line\b[\s,.;:]*", re.IGNORECASE)
+def spoken_commands(text: str, spoken_only: bool = False) -> str:
+    """Spoken punctuation and layout ("period", "new paragraph" ...) typed as marks."""
+    return commands.apply(text, spoken_only)
 
 
-def spoken_commands(text: str) -> str:
-    """'new paragraph' and 'new line' (with the punctuation speech recognition puts around them) as line breaks."""
-    text = _NEW_PARAGRAPH.sub("\n\n", text)
-    text = _NEW_LINE.sub("\n", text)
-    return text
+_NO_SPACE_BEFORE = ("\n", ",", ".", ";", ":", "?", "!", ")", "/")
 
 
 def join_piece(previous: str, piece: str) -> str:
     """``piece`` with the space it needs after ``previous`` (the text typed so far)."""
-    piece = piece.strip(" ")
+    piece = piece.lstrip(" ") if re.search(r"(^|\n)- $", piece) else piece.strip(" ")   # a new bullet keeps its space
     if not piece:
         return ""
-    if not previous or previous.endswith(("\n", " ")) or piece.startswith(("\n", ",", ".", ";", ":", "?", "!")):
+    # A sentence ended (or a line break was said) before this piece: it starts with a capital
+    if previous.strip() and re.search(r"[.?!]\s*$|\n\s*$|(^|\n)- $", previous) and piece[:1].islower():
+        piece = piece[0].upper() + piece[1:]
+    if piece.startswith('"') and (len(piece) == 1 or piece[1] in ' .,;:?!)\n'):
+        return piece                    # a closing quote
+    if not previous or previous.endswith(("\n", " ", "(", "/", "-")) or re.search(r'(^|\s)"$', previous) \
+            or piece.startswith(_NO_SPACE_BEFORE):
         return piece
     # A piece cut mid-sentence: speech recognition capitalises it as a new sentence
     if not re.search(r"[.?!:]\s*$", previous) and re.match(r"[A-Z][a-z]", piece) and not re.match(r"I\b", piece):
@@ -82,15 +89,18 @@ class LiveDictation:
     :param is_silent: float32 samples -> bool; the energy test when not given
     :param on_piece: called with ``(number, text)`` for every new piece (on the worker thread)
     :param on_finished: called once the last piece is done (on the worker thread)
-    :param plain: every piece is its own sentence, exactly as transcribed (no spoken "new line" commands, no
+    :param plain: every piece is its own sentence, exactly as transcribed (no spoken commands, no
         joining to the piece before): for translation, where each thing said is translated by itself
+    :param spoken_only: a sentence ends only where "period" is said: the speech-to-text's own full stops are dropped
+    :param correct: text -> text, applied to each piece before it is typed (misheard drug names fixed)
     """
 
     def __init__(self, open_stream: Callable[[], Tuple[object, Optional[Exception]]],
                  transcribe: Callable[[np.ndarray], str], is_silent: Optional[Callable[[np.ndarray], bool]] = None,
                  on_piece: Optional[Callable[[int, str], None]] = None,
                  on_finished: Optional[Callable[[], None]] = None, chunk: int = CHUNK, rate: int = RATE,
-                 pause_seconds: float = PAUSE_SECONDS, max_seconds: float = MAX_SECONDS, plain: bool = False):
+                 pause_seconds: float = PAUSE_SECONDS, max_seconds: float = MAX_SECONDS, plain: bool = False,
+                 spoken_only: bool = False, correct: Optional[Callable[[str], str]] = None):
         self.open_stream = open_stream
         self.transcribe = transcribe
         self.is_silent = is_silent or rms_silent
@@ -101,6 +111,11 @@ class LiveDictation:
         self.pause_seconds = pause_seconds
         self.max_seconds = max_seconds
         self.plain = plain
+        self.spoken_only = spoken_only
+        self.correct = correct
+        # The speech-to-text's punctuation at the end of the last piece, typed with the next piece unless
+        # that piece starts with punctuation said out loud (which replaces it)
+        self._held = ""
         self.level = 0.0
         self.error = ""
         self._pieces: List[str] = []
@@ -109,6 +124,7 @@ class LiveDictation:
         self._running = threading.Event()
         self._finished = threading.Event()
         self._cancelled = False
+        self._closed = False        # stopped at once: no more text is added
         self._started = 0.0
         self._stream = None
         self._reader = None
@@ -159,6 +175,26 @@ class LiveDictation:
         if wait:
             return self._finished.wait(wait)
         return self.finished
+
+    def stop_now(self):
+        """Stops at once: the microphone closes and the dictation is finished. Words not typed yet (still being
+        transcribed, or said since the last pause) are dropped; what was typed stays."""
+        self._cancelled = True
+        self._running.clear()
+        with self._lock:
+            if self._closed or self._finished.is_set():
+                return
+            held, self._held = self._held, ""
+            if held:
+                self._pieces.append(held)           # the full stop of the last sentence typed
+            number = len(self._pieces)
+            self._closed = True
+        self._finished.set()
+        if held and self.on_piece is not None:
+            try:
+                self.on_piece(number, held)
+            except Exception:
+                pass
 
     def cancel(self):
         """Stops without transcribing what is left."""
@@ -225,18 +261,34 @@ class LiveDictation:
                 except Exception as e:
                     self.error = f"What you said could not be transcribed: {e}"
                     continue
-                text = text.strip() if self.plain else spoken_commands(text.strip())
-                with self._lock:
-                    piece = text if self.plain else join_piece("".join(self._pieces), text)
-                    if not piece:
-                        continue
-                    self._pieces.append(piece)
-                    number = len(self._pieces)
-                if self.on_piece is not None:
+                if self.plain:
+                    self._add(text.strip())
+                    continue
+                if self.correct is not None:
                     try:
-                        self.on_piece(number, piece)
+                        text = self.correct(text)
                     except Exception:
-                        pass
+                        pass                            # typed as heard
+                body, held = commands.convert(text.strip(), self.spoken_only)
+                if not body.strip(" "):
+                    continue                            # nothing said (or only the speech-to-text's punctuation)
+                with self._lock:
+                    before = "".join(self._pieces)
+                    if body[0] in ".?!" and (before + self._held).rstrip(" ").endswith(body[0]):
+                        body = body[1:]                 # "?" written by the speech-to-text and said
+                        if not body.strip(" "):
+                            continue
+                    if body[0] in ".,;:?!)":
+                        lead = ""                       # said punctuation replaces the held one
+                    elif body[:1] == "\n":
+                        lead = self._held if re.fullmatch(r"[.?!]+", self._held or "x") else ""
+                    else:
+                        lead = self._held
+                    self._held = held
+                self._add(lead + join_piece(before + lead, body))
+            if self._held and not self._cancelled:
+                self._add(self._held)
+                self._held = ""
         finally:
             self._finished.set()
             if self.on_finished is not None:
@@ -244,6 +296,21 @@ class LiveDictation:
                     self.on_finished()
                 except Exception:
                     pass
+
+    def _add(self, piece: str):
+        """Hands on the next piece of text."""
+        if not piece:
+            return
+        with self._lock:
+            if self._closed:
+                return                              # stopped with stop_now: nothing more is typed
+            self._pieces.append(piece)
+            number = len(self._pieces)
+        if self.on_piece is not None:
+            try:
+                self.on_piece(number, piece)
+            except Exception:
+                pass
 
 
 # ------------------------------------------------------------------ AI tidy-up

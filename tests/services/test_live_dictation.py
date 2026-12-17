@@ -76,7 +76,7 @@ def test_pieces_are_cut_at_pauses_and_joined_as_one_sentence():
 
 def test_new_paragraph_and_numbering():
     d, _ = run([(1.5, 0.1), (0.8, 0), (1.5, 0.3), (0.8, 0), (1.3, 0.4)])
-    assert d.text == "The patient has a cough\n\nPlan: rest. fluids"
+    assert d.text == "The patient has a cough\n\nPlan: rest. Fluids"
     assert [n for n, _ in d.pieces(since=1)] == [2, 3]
 
 
@@ -102,8 +102,8 @@ def test_microphone_failure():
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("Cough, new line, fever.", "Cough\nfever."),
-    ("Plan. Next paragraph. Rest", "Plan\n\nRest"),
+    ("Cough, new line, fever.", "Cough\nFever."),
+    ("Plan. Next paragraph. Rest", "Plan.\n\nRest"),
     ("Her last period was in May.", "Her last period was in May."),
 ])
 def test_spoken_commands(text, expected):
@@ -169,6 +169,20 @@ def test_dictate_start_poll_stop_with_tidy():
     assert r["finished"] and asked["text"] == "The patient has a cough for three days"
     assert r["tidy"]["text"] == "The patient has a cough for three days."
     assert vc.dictate({"action": "poll", "id": did, "since": 2})["pieces"] == []
+
+
+def test_tidy_turned_off_in_the_session_menu_is_not_done():
+    vc, stream, asked = control([(1.5, 0.1), (0.8, 0), (1.4, 0.2), (0.8, 0)])
+    vc.tidy_allowed = lambda: False
+    reply = vc.dictate({"action": "start", "tidy": True})
+    assert reply["tidy_allowed"] is False
+    r = poll_until(vc, reply["id"], lambda r: len(r["pieces"]) == 2)
+    assert r["tidy"]["state"] == "none" and r["tidy_allowed"] is False
+    vc.dictate({"action": "stop", "id": reply["id"], "tidy": True})      # "Stop & tidy" from an older extension
+    r = poll_until(vc, reply["id"], lambda r: r["finished"])
+    time.sleep(0.3)
+    assert vc.dictate({"action": "poll", "id": reply["id"]})["tidy"]["state"] == "none"
+    assert "text" not in asked                                            # the AI was never asked
 
 
 def test_tidy_that_changes_meaning_is_refused():
@@ -264,3 +278,46 @@ def test_cancelling_when_the_page_is_left_frees_the_microphone():
     while vc.busy and time.time() < deadline:
         time.sleep(0.02)
     assert not vc.busy
+
+
+def test_stop_now_drops_words_not_typed_yet():
+    release = threading.Event()
+
+    def slow(audio):
+        text = fake_transcribe(audio)
+        if text == "for three days":
+            release.wait(5)            # the last words are still at the speech server
+        return text
+
+    stream = FakeStream([(1.5, 0.1), (0.8, 0), (1.4, 0.2), (0.8, 0)])
+    finished = threading.Event()
+    d = ld.LiveDictation(lambda: (stream, None), slow, on_finished=finished.set)
+    d.start()
+    deadline = time.time() + 10
+    while stream.pos < len(stream.data) and time.time() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.3)
+    d.stop_now()
+    assert d.finished and not d.recording            # stopped the moment it is turned off
+    assert d.text == "The patient has a cough"
+    release.set()                                     # the late words arrive: not typed
+    assert finished.wait(5)
+    assert d.text == "The patient has a cough"
+
+
+def test_chart_dictation_stops_at_once_form_dictation_waits():
+    def slow(audio):
+        time.sleep(3.0)
+        return fake_transcribe(audio)
+
+    vc, made = control_with([[(1.5, 0.1), (0.8, 0)], [(1.5, 0.1), (0.8, 0)]], transcribe=slow)
+    first = vc.dictate({"action": "start"})["id"]
+    time.sleep(1.0)                   # the words are being transcribed
+    vc.dictate({"action": "stop", "id": first, "now": True})
+    r = vc.dictate({"action": "poll", "id": first, "since": 0})
+    assert r["finished"] and r["pieces"] == []
+    second = vc.dictate({"action": "start"})["id"]
+    time.sleep(1.0)
+    vc.dictate({"action": "stop", "id": second})        # a form being described: the last words count
+    r = poll_until(vc, second, lambda r: r["finished"])
+    assert [t for _, t in r["pieces"]] == ["The patient has a cough"]

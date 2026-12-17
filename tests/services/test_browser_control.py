@@ -63,7 +63,7 @@ def test_cannot_start_while_busy_or_stop_when_idle():
 
 def test_note_as_plain_text():
     note = "# SOAP Note\n\n**Subjective:**\n* Chest pain for *three* days\n\n\n\n**Plan:** ECG"
-    assert bc.note_for_emr(note) == "SOAP Note\n\nSubjective:\n- Chest pain for three days\n\nPlan: ECG"
+    assert bc.note_for_emr(note) == "Subjective:\n- Chest pain for three days\n\nPlan: ECG"
     assert bc.note_for_emr("BP 140/90, 2*3 = 6") == "BP 140/90, 2*3 = 6"
 
 
@@ -145,7 +145,7 @@ def test_plain_note_removes_asterisks():
     from services.note_text import plain_note
     note = ("**SOAP Note**\n\n**Subjective:**\n* Chest pain for three days.\n*   Takes *metformin*.\n"
             "  * nested point\n\n**Plan:** ECG.\n*\nBP 140/90, 2*3 tabs")
-    assert plain_note(note) == ("SOAP Note\n\nSubjective:\n- Chest pain for three days.\n- Takes metformin.\n"
+    assert plain_note(note) == ("Subjective:\n- Chest pain for three days.\n- Takes metformin.\n"
                                 "  - nested point\n\nPlan: ECG.\n\nBP 140/90, 2*3 tabs")
 
 

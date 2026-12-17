@@ -41,6 +41,7 @@
   const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
 
   let tidyDefault = false;
+  let tidyAllowed = true;   // FreeScribe's Session menu can turn the AI tidy-up off
   try { chrome.storage.local.get("fsDictTidy", (v) => { tidyDefault = !!(v && v.fsDictTidy); }); } catch (_error) { /* orphaned */ }
   const setTidyDefault = (on) => { tidyDefault = !!on; try { chrome.storage.local.set({ fsDictTidy: tidyDefault }); } catch (_error) { /* orphaned */ } };
 
@@ -148,6 +149,7 @@ tr.off td { opacity: .45; }
     if (dict && !previous) return dict;
     try {
       const reply = await fs("/api/dictate", { action: "start" });
+      if (typeof reply.tidy_allowed === "boolean") tidyAllowed = reply.tidy_allowed;
       if (previous) previous.detached = true;
       dict = { id: reply.id, mode, since: 0, queue: [], text: "", frames: new Set(), where: "", level: 0, elapsed: 0,
                phase: "live", tidy: null, error: "", onPiece, started: Date.now(), previous };
@@ -164,8 +166,10 @@ tr.off td { opacity: .45; }
     if (!dict || dict.phase !== "live") return;
     dict.phase = tidy ? "tidying" : "finishing";
     dict.wantTidy = !!tidy;
+    dict.stoppedNow = dict.mode === "chart";       // nothing more is typed: say so straight away
     renderBar();
-    try { await fs("/api/dictate", { action: "stop", id: dict.id, tidy: !!tidy }); } catch (_error) { /* polled below */ }
+    // Chart dictation stops at once (words not typed yet are dropped); describing a form keeps the last words
+    try { await fs("/api/dictate", { action: "stop", id: dict.id, tidy: !!tidy, now: dict.mode === "chart" }); } catch (_error) { /* polled below */ }
   }
 
   async function cancelDictation() {
@@ -192,6 +196,10 @@ tr.off td { opacity: .45; }
         d.queue.push(text);
         if (d.onPiece) d.onPiece(d.text);
       }
+      if (typeof r.tidy_allowed === "boolean" && r.tidy_allowed !== tidyAllowed) {
+        tidyAllowed = r.tidy_allowed;
+        if (d.mode === "chart" && d.phase === "live") renderBar();
+      }
       d.level = r.level;
       d.elapsed = r.elapsed;
       if (r.error) d.error = r.error;
@@ -204,7 +212,7 @@ tr.off td { opacity: .45; }
         break;
       }
       renderBar();
-      await sleep(d.phase === "live" ? 350 : 500);
+      await sleep(d.stoppedNow && d.phase === "finishing" ? 0 : d.phase === "live" ? 350 : 500);
     }
     if ((dict !== d && !d.detached) || d.cancelled) { d.done = true; return; }
     if (d.mode === "chart") await finishChart(d);
@@ -285,14 +293,14 @@ tr.off td { opacity: .45; }
         ? `<span class="where warn">Click in the box where the text should go</span>` : `<span class="where">${where}</span>`;
       const status = live
         ? `<span class="dot"></span><span class="what">Dictating ${clock(d.elapsed)}</span><span class="level"><span style="width:${Math.round(Math.min(1, d.level * 1.6) * 100)}%"></span></span>`
-        : `<span class="spin"></span><span class="what">${d.phase === "tidying" ? "Tidying with the AI…" : "Typing the last words…"}</span>`;
+        : `<span class="spin"></span><span class="what">${d.phase === "tidying" ? "Tidying with the AI…" : d.stoppedNow ? "Stopped" : "Typing the last words…"}</span>`;
       const tail = d.text.slice(-400);
       html = `<div class="bar" role="status" aria-live="polite"><div class="top">${status}${hint}
           <button class="x" data-do="cancel" title="Cancel (what was typed stays)" aria-label="Cancel">×</button></div>
-        ${tail ? `<div class="text"><bdi>${esc(tail)}</bdi></div>` : `<div class="text"><bdi>Start talking. Pause briefly and the words appear. Say “new line” or “new paragraph” for a break.</bdi></div>`}
+        ${tail ? `<div class="text"><bdi>${esc(tail)}</bdi></div>` : `<div class="text"><bdi>Start talking. Pause briefly and the words appear. Say “period”, “comma”, “question mark”, “new line” or “new paragraph” for punctuation and breaks.</bdi></div>`}
         ${live ? `<div class="row"><span class="link">${(window.__fsKeys || {}).dictate ? esc(window.__fsKeys.dictate) + " stops" : ""}</span><span class="spacer"></span>
-          <button class="btn ${tidyDefault ? "ghost" : "danger"}" data-do="stop">Stop</button>
-          <button class="btn ${tidyDefault ? "danger" : "ghost"}" data-do="stop-tidy" title="The AI fixes punctuation and misheard words; numbers are never changed">Stop &amp; tidy with AI</button></div>` : ""}
+          <button class="btn ${tidyDefault && tidyAllowed ? "ghost" : "danger"}" data-do="stop">Stop</button>
+          ${tidyAllowed ? `<button class="btn ${tidyDefault ? "danger" : "ghost"}" data-do="stop-tidy" title="The AI fixes punctuation and misheard words; numbers are never changed">Stop &amp; tidy with AI</button>` : ""}</div>` : ""}
         ${d.error ? `<div class="msg warn">${esc(d.error)}</div>` : ""}</div>`;
     } else {
       const m = barMessage;
@@ -330,7 +338,7 @@ tr.off td { opacity: .45; }
 
   async function toggle() {
     if (form) return;      // the form window has its own buttons
-    if (dict && dict.mode === "chart" && dict.phase === "live") { stopDictation(tidyDefault); return; }
+    if (dict && dict.mode === "chart" && dict.phase === "live") { stopDictation(tidyDefault && tidyAllowed); return; }
     try { await startDictation("chart"); } catch (_error) { /* shown */ }
   }
 
@@ -565,7 +573,7 @@ tr.off td { opacity: .45; }
     toggle,
     openForm,
     active: () => !!dict,
-    tidy: () => tidyDefault,
+    tidy: () => tidyDefault && tidyAllowed,
     setTidy: setTidyDefault,
   };
 })();

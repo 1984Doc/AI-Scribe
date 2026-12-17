@@ -11,6 +11,7 @@ threads and are put into the widget here, on the Tk thread.
 This software is released under the AGPL-3.0 license.
 """
 
+import re
 import tkinter as tk
 from typing import Callable, Optional
 
@@ -19,9 +20,9 @@ POLL_MS = 200
 
 def _spaced(before: str, piece: str) -> str:
     """``piece`` with a space in front when the text before the cursor needs one, without when it doesn't."""
-    if not before or before[-1].isspace():
+    if not before or before[-1].isspace() or before.endswith(("(", "/", "-")) or re.search(r'(^|\s)"$', before):
         return piece.lstrip(" ")
-    if piece[:1] in (" ", "\n", ",", ".", ";", ":", "?", "!"):
+    if piece[:1] in (" ", "\n", ",", ".", ";", ":", "?", "!", ")", "/") or re.match(r'"($|[\s.,;:?!)])', piece):
         return piece
     return " " + piece
 
@@ -90,11 +91,24 @@ class VoiceTyping:
         self._job = self.root.after(POLL_MS, self._poll)
         return ""
 
-    def stop(self):
-        """Stop listening; the last words are still typed."""
-        if self.dictation is not None and self.dictation.recording:
-            self.dictation.stop()
-            self._state("finishing")
+    def stop(self, wait_for_last_words: bool = False):
+        """Stop listening. Dictation stops at once: words not typed yet are dropped. With
+        ``wait_for_last_words`` (a spoken request, which is only useful whole) they are still typed."""
+        if self.dictation is None:
+            return
+        if wait_for_last_words:
+            if self.dictation.recording:
+                self.dictation.stop()
+                self._state("finishing")
+            return
+        self.dictation.stop_now()
+        try:
+            for number, piece in self.dictation.pieces(self._since):     # already transcribed: still typed
+                self._since = number
+                self._type(piece)
+        except tk.TclError:
+            pass                                                        # the box was closed
+        self._end(call_done=True)
 
     def cancel(self):
         """Stop without typing what is still being transcribed (what was typed stays)."""

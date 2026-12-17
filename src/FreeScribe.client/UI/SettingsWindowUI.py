@@ -381,8 +381,17 @@ class SettingsWindowUI:
         self.drug_check_var = tk.IntVar(value=1 if self.settings.editable_settings.get(
             SettingsKeys.DRUG_NAME_CHECK.value, True) else 0)
         tk.Checkbutton(frame, variable=self.drug_check_var, text=(
-            "Underline words in transcripts and notes that look like a misheard drug name "
-            "(drug names from Health Canada and RxNorm)")).grid(row=3, column=0, sticky="w", pady=(6, 0))
+            "Underline words in transcripts and notes that look like a misheard drug name, and fix clearly "
+            "misheard ones while dictating (drug names from Health Canada and RxNorm)")).grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.note_check_var = tk.IntVar(value=1 if self.settings.editable_settings.get(
+            SettingsKeys.NOTE_DETAIL_CHECK.value, True) else 0)
+        tk.Checkbutton(frame, variable=self.note_check_var, text=(
+            "Highlight numbers, drugs and tests in the note that are not in the transcript or Context "
+            "(the AI may have added them)")).grid(row=4, column=0, sticky="w", pady=(2, 0))
+        self.full_stops_var = tk.IntVar(value=1 if self.settings.editable_settings.get(
+            SettingsKeys.DICTATION_FULL_STOPS_WHEN_SAID.value, False) else 0)
+        tk.Checkbutton(frame, variable=self.full_stops_var, text=(
+            "Dictation: type punctuation only when I say it (\"period\", \"comma\", \"question mark\" ...)")).grid(row=5, column=0, sticky="w", pady=(2, 0))
 
     def toggle_remote_whisper_settings(self):
         current_state = self.settings.editable_settings_entries[SettingsKeys.LOCAL_WHISPER.value].get()
@@ -969,6 +978,9 @@ pady=5, sticky="w")
         # medical vocabulary and the drug-name check
         self.settings.editable_settings[SettingsKeys.MEDICAL_VOCABULARY.value] = self.vocabulary_text.get("1.0", "end-1c").strip()
         self.settings.editable_settings[SettingsKeys.DRUG_NAME_CHECK.value] = bool(self.drug_check_var.get())
+        self.settings.editable_settings[SettingsKeys.NOTE_DETAIL_CHECK.value] = bool(self.note_check_var.get())
+        self.settings.editable_settings[SettingsKeys.DICTATION_FULL_STOPS_WHEN_SAID.value] = \
+            bool(self.full_stops_var.get())
 
         if FeatureToggle.INTENT_ACTION:
             # Save Google Maps API key

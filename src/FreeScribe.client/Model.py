@@ -1,5 +1,6 @@
 from llama_cpp import Llama
 import os
+import re
 from typing import Optional, Dict, Any
 import threading
 from UI.LoadingWindow import LoadingWindow
@@ -65,6 +66,10 @@ class Model:
             n_threads: Number of CPU threads
             seed: Random seed for reproducibility
         """
+        # Held while the model writes a reply and while it is closed, so that closing it (Settings >
+        # Save reloads the model) waits for the reply instead of freeing memory the reply still uses.
+        self._lock = threading.Lock()
+        self.model = None
         try:
             # Set environment variables for GPU
             os.environ["CUDA_VISIBLE_DEVICES"] = str(main_gpu)
@@ -114,6 +119,12 @@ class Model:
         Returns:
             Generated text response
         """
+        with self._lock:
+            if self.model is None:
+                return "(RuntimeError): The AI model was unloaded. Wait for it to load again, then try again."
+            return self._generate_locked(prompt, max_tokens, temperature, top_p, repeat_penalty)
+
+    def _generate_locked(self, prompt, max_tokens, temperature, top_p, repeat_penalty) -> str:
         try:
             # Generate response using the model
 
@@ -152,14 +163,16 @@ class Model:
 
     def close(self):
         """
-        Unloads the model from GPU memory.
+        Unloads the model from GPU memory. Waits for a reply that is being written to finish.
         """
-        self.model.close()
-        self.model = None
+        with self._lock:
+            if self.model is not None:
+                self.model.close()
+            self.model = None
 
     def __del__(self):
         """Cleanup GPU memory on deletion"""
-        if self.model is not None:
+        if getattr(self, "model", None) is not None:
             self.model.close()
         self.model = None
 
@@ -230,8 +243,12 @@ class ModelManager:
             setting = app_settings.editable_settings[SettingsKeys.LOCAL_LLM_MODEL.value]
             model_path, used_fallback = local_model_path(setting)
             if used_fallback:
-                logger.warning(f"The AI Model setting ({setting!r}) is not a model file; "
-                               f"loading the bundled model from {model_path}")
+                missing_file = bool(re.search(r"\.(?:gguf|bin|safetensors)$|[/\\]", setting or ""))
+                # A remote model name (the default, "gemma2:2b-instruct-q8_0") just means the built-in model;
+                # a model file that has gone missing is worth a warning
+                (logger.warning if missing_file else logger.info)(
+                    f"The AI Model setting ({setting!r}) is not a model file; "
+                    f"loading the bundled model from {model_path}")
 
             try:
                 context_size = app_settings.editable_settings.get(
@@ -320,8 +337,8 @@ class ModelManager:
         the application.
         """
         if ModelManager.local_model is not None:
-            if ModelManager.local_model.model is not None:
-                ModelManager.local_model.model.close()
+            if isinstance(ModelManager.local_model, Model):
+                ModelManager.local_model.close()     # waits for a reply in progress
             del ModelManager.local_model
             ModelManager.local_model = None
         logger.debug(f"{ModelManager.local_model=}")

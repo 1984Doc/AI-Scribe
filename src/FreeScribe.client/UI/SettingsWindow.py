@@ -49,6 +49,19 @@ def is_local_model_name(name):
 
 MODEL_LIST_FAILURES = ("Failed to load models", "Invalid LLM Endpoint", "No models available")
 
+
+
+def _same_local_model(old_model, new_model) -> bool:
+    """Both settings load the same model file (a remote model name loads the built-in model)."""
+    if old_model == new_model:
+        return True
+    from utils.model_path import local_model_path
+    try:
+        old_path, new_path = local_model_path(old_model)[0], local_model_path(new_model)[0]
+        return os.path.normcase(os.path.abspath(old_path)) == os.path.normcase(os.path.abspath(new_path))
+    except Exception:
+        return False
+
 class SettingsWindow():
     """
     Manages application settings related to audio processing and external API services.
@@ -165,6 +178,12 @@ class SettingsWindow():
             SettingsKeys.MEDICAL_VOCABULARY.value: "",
             # Underline words in notes and transcripts that look like a misheard drug name
             SettingsKeys.DRUG_NAME_CHECK.value: True,
+            # Dictation ends a sentence only where "period" is said (the speech-to-text's own full stops are dropped)
+            SettingsKeys.DICTATION_FULL_STOPS_WHEN_SAID.value: False,
+            # The Chrome extension offers "Stop & tidy with AI" for dictation (Session menu)
+            SettingsKeys.DICTATION_AI_TIDY.value: True,
+            # Highlight numbers, drugs and tests in the note that the transcript and Context don't contain
+            SettingsKeys.NOTE_DETAIL_CHECK.value: True,
             # The Chrome extension may control recording and fetch notes (127.0.0.1 only, paired by code)
             SettingsKeys.BROWSER_EXTENSION.value: False,
             SettingsKeys.BROWSER_EXTENSION_PORT.value: 52617,
@@ -668,7 +687,7 @@ class SettingsWindow():
             if new_use_local_llm:
                 if any([
                     old_use_local_llm != new_use_local_llm,
-                    old_model != new_model,
+                    not _same_local_model(old_model, new_model),
                     old_architecture != new_architecture,
                     int(old_context_window) != int(new_context_window)]
                 ):

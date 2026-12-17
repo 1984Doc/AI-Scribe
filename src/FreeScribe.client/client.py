@@ -94,6 +94,7 @@ from UI.FormFillWindow import FormFillWindow
 from services.chat import compose_chat_prompt, form_event_text
 from services.dictation import Dictation, to_wav_bytes
 from services import activity_log
+from services import text_shortcuts
 from services.medical_vocab import (DrugLexicon, VisitLanguage, build_speech_prompt, is_prompt_echo,
                                     split_terms)
 from utils.ui_state import UIState
@@ -496,6 +497,21 @@ def get_drug_lexicon():
     return _drug_lexicon
 
 
+_drug_fixer = None
+
+
+def fix_misheard_drugs(text):
+    """Drug names the speech-to-text clearly misheard, corrected, in dictation and visit transcripts
+    (services/drug_correction.py). Follows Settings > "Check Drug Names"."""
+    global _drug_fixer
+    if not app_settings.editable_settings.get(SettingsKeys.DRUG_NAME_CHECK.value, True):
+        return text
+    if _drug_fixer is None:
+        from services.drug_correction import DrugFixer
+        _drug_fixer = DrugFixer(get_drug_lexicon())
+    return _drug_fixer.fix(text)
+
+
 def find_drug_flags(text):
     """Words in ``text`` that look like a misheard drug name, when the check is on."""
     if not app_settings.editable_settings.get(SettingsKeys.DRUG_NAME_CHECK.value, True):
@@ -504,6 +520,24 @@ def find_drug_flags(text):
         return get_drug_lexicon().flags(text)
     except Exception as e:
         logger.exception(f"Drug-name check failed: {e}")
+        return []
+
+
+def find_note_flags(text, sources, extra=()):
+    """Details of a note or document (numbers, drugs, tests) that ``sources`` (the transcript and Context)
+    don't contain, when the check is on: [(start, end, text, why)] (services/note_support.py)."""
+    if not app_settings.editable_settings.get(SettingsKeys.NOTE_DETAIL_CHECK.value, True):
+        return []
+    from services import note_support
+    try:
+        today = datetime.date.today()
+        known = [today.isoformat(), today.strftime("%d/%m/%Y %B %d %Y"), " ".join(extra)]
+        known += [str(v) for v in clinician_profile().values()]
+        found = note_support.find_unsupported(text, sources, get_drug_lexicon(), known)
+        return [(start, end, detail, note_support.describe((start, end, detail, why)))
+                for start, end, detail, why in found]
+    except Exception as e:
+        logger.exception(f"Note detail check failed: {e}")
         return []
 
 
@@ -536,7 +570,16 @@ def transcribe_local(audio):
     if is_prompt_echo(text, prompt):
         logger.info("Dropped a piece of transcript that only repeated the vocabulary prompt")
         return ""
-    return text
+    return _fix_drugs_safely(text)
+
+
+def _fix_drugs_safely(text):
+    """``fix_misheard_drugs`` that never loses the transcript: on any problem the text is kept as heard."""
+    try:
+        return fix_misheard_drugs(text) if text else text
+    except Exception as e:
+        logger.exception(f"Fixing misheard drug names failed: {e}")
+        return text
 
 
 def get_prompt(formatted_message):
@@ -647,8 +690,10 @@ def double_check_stt_model_loading(task_done_var, task_cancel_var):
                     logger.debug(f"user canceled after {time.monotonic() - time_start} seconds")
                     return
                 if time.monotonic() - time_start > timeout:
-                    messagebox.showerror("Error",
-                                         f"Timed out while loading local Speech to Text model after {timeout} seconds.")
+                    # This runs on a worker thread: show the message from the Tk main thread (on Linux a
+                    # dialog opened from a worker thread cannot be clicked)
+                    root.after(0, lambda: messagebox.showerror(
+                        "Error", f"Timed out while loading local Speech to Text model after {timeout} seconds."))
                     task_cancel_var.set(True)
                     return
                 if not is_whisper_lock():
@@ -663,8 +708,8 @@ def double_check_stt_model_loading(task_done_var, task_cancel_var):
 
     except Exception as e:
         logger.exception(str(e))
-        messagebox.showerror("Error",
-                             f"An error occurred while loading Speech to Text model synchronously {type(e).__name__}: {e}")
+        message = f"An error occurred while loading Speech to Text model synchronously {type(e).__name__}: {e}"
+        root.after(0, lambda: messagebox.showerror("Error", message))
     finally:
         logger.info(f"*** Double Checking STT model Complete - Model Current Status: {is_whisper_valid()}")
         if stt_loading_window:
@@ -984,7 +1029,7 @@ def realtime_text():
                         logger.info(f"Response from whisper with status code: {response.status_code}")
 
                         if response.status_code == 200:
-                            text = response.json()['text']
+                            text = _fix_drugs_safely(response.json()['text'])
                             if app_settings.editable_settings[SettingsKeys.ENABLE_HALLUCINATION_CLEAN.value] and FeatureToggle.HALLUCINATION_CLEANING:
                                 text = hallucination_cleaner.clean_text(text)
                             if not local_cancel_flag and not is_audio_processing_realtime_canceled.is_set():
@@ -1408,7 +1453,7 @@ def send_audio_to_server():
                 # check if canceled, if so do not update the UI
                 if not is_audio_processing_whole_canceled.is_set():
                     # Update the UI with the transcribed text
-                    transcribed_text = response.json()['text']
+                    transcribed_text = _fix_drugs_safely(response.json()['text'])
                     if app_settings.editable_settings[SettingsKeys.ENABLE_HALLUCINATION_CLEAN.value] and FeatureToggle.HALLUCINATION_CLEANING:
                         transcribed_text = hallucination_cleaner.clean_text(transcribed_text)
                         try:
@@ -1558,8 +1603,13 @@ def update_gui_with_response(response_text):
             # copy/paste may be disabled in sandbox environment
             pyperclip.copy(text.strip())
         except Exception as e:
-            copied = False
-            logger.warning(str(e))
+            # On Linux pyperclip needs xclip, xsel or wl-clipboard; Tk's own clipboard needs nothing
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(text.strip())
+            except tk.TclError:
+                copied = False
+                logger.warning(str(e))
         workspace.toast("Note ready and copied to clipboard" if copied else "Note ready")
     stop_flashing()
     
@@ -1721,9 +1771,31 @@ def _ask_in_popup(title, text, options, answer_of):
             _question.update(id=question_id, text=text, options=[{"id": i, "label": l} for i, l in options],
                              answer=answer)
 
+    def show():
+        return PopupBox(parent=root, title=title, message=text, button_text_1=options[0][1],
+                        button_text_2=options[1][1], on_open=opened)
+
     try:
-        popup = PopupBox(parent=root, title=title, message=text, button_text_1=options[0][1],
-                         button_text_2=options[1][1], on_open=opened)
+        if threading.current_thread() is threading.main_thread():
+            popup = show()
+        else:
+            # Build the pop-up on the Tk main thread and wait here for the answer: on Linux (XWayland)
+            # a window created from a worker thread gets no mouse input, so its buttons cannot be clicked.
+            done, result = threading.Event(), {}
+
+            def build():
+                try:
+                    result["popup"] = show()
+                except BaseException as e:
+                    result["error"] = e
+                finally:
+                    done.set()
+
+            root.after(0, build)
+            done.wait()
+            if "error" in result:
+                raise result["error"]
+            popup = result["popup"]
     finally:
         with _question_lock:
             if _question.get("id") == question_id:
@@ -2251,13 +2323,23 @@ def _visit_facts(source, cancel_event=None, progress=None):
     return sheet
 
 
-def _ask_form_values(asked, source, mapping, form_title, cancel_event=None, progress=None, read_facts=None):
+def _ask_form_values(asked, source, mapping, form_title, cancel_event=None, progress=None, read_facts=None,
+                     left_empty=None):
     """
     Asks the model for ``asked`` fields from ``source``; returns ({field name: value}, problems).
-    ``read_facts(text)`` reports progress while the visit's facts are read first.
+    ``read_facts(text)`` reports progress while the visit's facts are read first. The labels of fields
+    about who the patient is that were left empty because the visit doesn't say are added to ``left_empty``.
     """
     with activity_log.purpose("Filling a form", form=form_title):
-        return _ask_form_values_inner(asked, source, mapping, form_title, cancel_event, progress, read_facts)
+        values, problems = _ask_form_values_inner(asked, source, mapping, form_title, cancel_event, progress,
+                                                  read_facts)
+    # A small model makes up a patient (name, birth date, sex) when the visit doesn't say
+    emptied = form_filler.drop_invented_identity(asked, values, form_filler.restore(source, mapping))
+    if emptied:
+        logger.info(f"Form: {len(emptied)} answer(s) about who the patient is were not in the visit; left empty")
+        if left_empty is not None:
+            left_empty.extend(emptied)
+    return values, problems
 
 
 def _ask_form_values_inner(asked, source, mapping, form_title, cancel_event=None, progress=None, read_facts=None):
@@ -2315,12 +2397,14 @@ def _fill_form_thread(prepared, asked, source, mapping, form_title, session_titl
     loading_window = LoadingWindow(root, "Filling form", "Reading the form…", on_cancel=cancel,
                                    note_text=f"{len(asked)} fields to fill. Nothing is saved until you review it.")
 
+    emptied = []
+
     def work():
         found, issues = _ask_form_values(
             asked, source, mapping, form_title, cancel_event,
             progress=lambda done, size, total: loading_window.set_text(
                 f"Filling fields {done + 1}–{done + size} of {total}…"),
-            read_facts=loading_window.set_text)
+            read_facts=loading_window.set_text, left_empty=emptied)
         values.update(found)
         problems.extend(issues)
 
@@ -2337,6 +2421,9 @@ def _fill_form_thread(prepared, asked, source, mapping, form_title, session_titl
         report_error(f"The form could not be filled. {problems[0]}")
         return
     run_on_ui(_show_form_review, prepared, values, session_title, session_id)
+    if emptied:
+        names = ", ".join(dict.fromkeys(label.strip(" :") for label in emptied))
+        run_on_ui(lambda: workspace.toast(f"Left empty, not in the visit or chart: {names}", icon_name="info"))
 
 
 def _log_form_saved(path, window, session):
@@ -2474,7 +2561,9 @@ def new_live_dictation(on_piece=None):
 
     dictation = LiveDictation(open_microphone_stream, lambda audio: transcribe_audio(audio, keep_loaded=True),
                               is_silent=lambda samples: is_silent(samples, threshold), on_piece=on_piece,
-                              on_finished=finished)
+                              on_finished=finished, spoken_only=bool(app_settings.editable_settings.get(
+                                  SettingsKeys.DICTATION_FULL_STOPS_WHEN_SAID.value, False)),
+                              correct=fix_misheard_drugs)
     _mic_users.add(dictation)
     return dictation
 
@@ -2634,6 +2723,13 @@ def open_translate():
     """The Translate window: two people, two languages, on this computer."""
     from UI.TranslateWindow import TranslateWindow
     TranslateWindow.show(root, translate_backend, run_on_ui, ui_state)
+
+
+def set_dictation_tidy(on):
+    """Session menu: offer (or stop offering) "Stop & tidy with AI" in the Chrome extension's dictation."""
+    app_settings.editable_settings[SettingsKeys.DICTATION_AI_TIDY.value] = bool(on)
+    app_settings.save_settings_to_file()
+    workspace.toast("Dictation: AI tidy-up " + ("on" if on else "off. Stop just stops."))
 
 
 def tidy_dictation(text, done):
@@ -3577,6 +3673,7 @@ window.load_main_window()
 # connection that only this computer can reach, paired by a code (see
 # services/extension_server.py and the "Chrome extension" tool in the sidebar).
 extension_server = None
+_extension_control = None
 extension_server_error = ""
 
 
@@ -3730,14 +3827,19 @@ def start_extension_server():
             sessions=_extension_sessions,
             extension_version=version_of(get_file_path('assets', 'browser_extension')),
             version=get_application_version())
+        global _extension_control
+        _extension_control = control
         from services.voice_control import VoiceControl, VoiceError
         voice = VoiceControl(make_dictation=new_live_dictation, mic_busy=mic_busy_reason,
-                             tidy=tidy_dictation, fill_form=fill_web_form)
+                             tidy=tidy_dictation, fill_form=fill_web_form,
+                             tidy_allowed=lambda: bool(app_settings.editable_settings.get(
+                                 SettingsKeys.DICTATION_AI_TIDY.value, True)))
         voice.on_dictated = lambda text: activity_log.log.record(
             "dictation", "Dictated through the Chrome extension", session=("", ""), text=text, source="extension")
         extension_server = ExtensionServer(
             port, code=_extension_code,
-            get_routes={"/api/status": control.status, "/api/note": control.note},
+            get_routes={"/api/status": _extension_status, "/api/note": control.note,
+                        "/api/text_shortcuts": _extension_text_shortcuts},
             post_routes={"/api/record": control.record, "/api/context": control.context,
                          "/api/patient": control.patient, "/api/session": control.session,
                          "/api/dictate": voice.dictate, "/api/eform": voice.eform,
@@ -3844,14 +3946,18 @@ workspace = Workspace(
         "open_translate": open_translate,
         "open_oscar_records": open_oscar_records,
         "find_drug_flags": find_drug_flags,
+        "find_note_flags": find_note_flags,
         "open_eform_mapper": open_eform_mapper,
         "open_browser_extension": open_browser_extension,
         "toggle_view": toggle_view,
+        "dictation_tidy": lambda: bool(app_settings.editable_settings.get(SettingsKeys.DICTATION_AI_TIDY.value, True)),
+        "set_dictation_tidy": set_dictation_tidy,
         "open_settings": window.open_settings,
         "help_guide": window.open_help_guide,
         "about": window.open_about,
         "third_party_notices": window.open_third_party_notices,
         "keyboard_shortcuts": lambda: open_keyboard_shortcuts(),
+        "text_shortcuts": lambda: open_text_shortcuts(),
         "debug_window": window.open_debug_window,
         "manage_recordings": window.open_recordings_manager,
         "manage_logs": window.open_log_window,
@@ -3905,12 +4011,32 @@ def open_keyboard_shortcuts():
         workspace.toast("Keyboard shortcuts saved")
 
     ShortcutsWindow(root, save)
+
+
+def open_text_shortcuts():
+    """Tools > Text shortcuts (the Chrome extension picks up the new list within a few seconds)."""
+    from UI.TextShortcuts import TextShortcutsWindow
+    TextShortcutsWindow(root, on_save=lambda items: workspace.toast("Text shortcuts saved"))
+
+
+def _extension_text_shortcuts():
+    """The text shortcuts, for the Chrome extension to expand in the EMR."""
+    return {"rev": text_shortcuts.revision(), "shortcuts": text_shortcuts.current()}
+
+
+def _extension_status():
+    reply = _extension_control.status()
+    reply["text_shortcuts_rev"] = text_shortcuts.revision()
+    return reply
 # Dictation typed at the cursor in the note area, the assistant bar and the form review (UI/VoiceTyping.py)
 from UI.VoiceTyping import VoiceTyping
 workspace.enable_dictation(VoiceTyping(root, new_live_dictation, mic_busy_reason))
 Shortcuts.install(root, {"record": _shortcut_record, "pause": toggle_pause, "dictate": workspace.toggle_dictation},
                   app_settings.editable_settings.get(SettingsKeys.APP_SHORTCUTS.value) or {})
 workspace.shortcuts_changed()
+# Text shortcuts (Tools > Text shortcuts) expand in every text box from here on
+import UI.TextShortcuts
+UI.TextShortcuts.enabled = True
 
 # Window size: the last one used if it still fits this screen, otherwise the default
 root.minsize(Theme.px(Workspace.MIN_SIZE[0]), Theme.px(Workspace.MIN_SIZE[1]))

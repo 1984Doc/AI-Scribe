@@ -18,6 +18,7 @@ from tkinter import ttk
 import pyaudio
 import numpy as np
 from utils.log_config import logger
+import utils.system
 
 
 class MicrophoneState:
@@ -129,6 +130,14 @@ class MicrophoneTestFrame:
                 MicrophoneState.SELECTED_MICROPHONE_NAME = selected_name
                 MicrophoneState.SELECTED_MICROPHONE_INDEX = self.mic_mapping[selected_name]
 
+    def _fallback_index(self):
+        """The device to use when none has been chosen (or the chosen one is gone)."""
+        # On Linux the first device is usually a raw sound card (hw:...) that cannot record at
+        # 16 kHz; the system default (PipeWire / PulseAudio) converts any rate, so start there.
+        if utils.system.is_linux() and self.default_input_index in [i for i, _ in self.mic_list]:
+            return self.default_input_index
+        return self.mic_list[0][0]
+
     def microphone_names(self):
         """Names of the available input devices."""
         return [name for _, name in self.mic_list]
@@ -144,7 +153,7 @@ class MicrophoneTestFrame:
         if MicrophoneState.SELECTED_MICROPHONE_INDEX is not None:
             self.update_selected_microphone(MicrophoneState.SELECTED_MICROPHONE_INDEX)
         elif self.mic_list:
-            self.update_selected_microphone(self.mic_list[0][0])
+            self.update_selected_microphone(self._fallback_index())
         self._notify()
 
     def select_microphone(self, selected_name):
@@ -191,7 +200,7 @@ class MicrophoneTestFrame:
             self.reopen_stream()
         elif self.mic_list:
             # If the selected microphone is no longer available, select the first one
-            self.update_selected_microphone(self.mic_list[0][0])
+            self.update_selected_microphone(self._fallback_index())
         else:
             MicrophoneState.SELECTED_MICROPHONE_INDEX = None
             MicrophoneState.SELECTED_MICROPHONE_NAME = None

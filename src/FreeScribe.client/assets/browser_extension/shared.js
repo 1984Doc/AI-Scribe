@@ -57,6 +57,17 @@ const fsRecord = (action) => fsCall("/api/record", { action });
 const fsNote = () => fsCall("/api/note");
 const fsAddContext = (text) => fsCall("/api/context", { text });
 
+// Text shortcuts (FreeScribe's Tools > Text shortcuts): kept in the extension's storage, where the
+// EMR pages read them, and fetched again whenever FreeScribe's status says the list has changed
+async function fsSyncTextShortcuts(status) {
+  const rev = status && status.text_shortcuts_rev;
+  if (!rev) return;
+  const { textShortcuts } = await chrome.storage.local.get("textShortcuts");
+  if (textShortcuts && textShortcuts.rev === rev) return;
+  const list = await fsCall("/api/text_shortcuts");
+  await chrome.storage.local.set({ textShortcuts: { rev: list.rev, shortcuts: list.shortcuts || [] } });
+}
+
 /* ----------------------------------------------------------------- the badge */
 async function fsShowBadge(status) {
   let text = "", colour = "#5E5E62";
@@ -396,8 +407,8 @@ function fsDictInsert(text, sid) {
     pre.selectNodeContents(el);
     pre.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
     const before = pre.toString();
-    if (!before || /\s$/.test(before)) text = text.replace(/^ +/, "");
-    else if (!/^[\s,.;:?!]/.test(text)) text = " " + text;
+    if (!before || /[\s(\/-]$|(^|\s)"$/.test(before)) text = text.replace(/^ +/, "");
+    else if (!/^[\s,.;:?!)\/]|^"($|[\s.,;:?!)])/.test(text)) text = " " + text;
     const at = before.length;
     if (!span || span.el !== el || span.end !== at) {
       span = { el, text: "", start: at, end: at };
@@ -411,8 +422,8 @@ function fsDictInsert(text, sid) {
     const at = el.selectionStart ?? value.length;
     const end = el.selectionEnd ?? at;
     const before = value.slice(0, at);
-    if (!before || /\s$/.test(before)) text = text.replace(/^ +/, "");
-    else if (!/^[\s,.;:?!]/.test(text)) text = " " + text;
+    if (!before || /[\s(\/-]$|(^|\s)"$/.test(before)) text = text.replace(/^ +/, "");
+    else if (!/^[\s,.;:?!)\/]|^"($|[\s.,;:?!)])/.test(text)) text = " " + text;
     if (el.maxLength > 0) text = text.slice(0, Math.max(0, el.maxLength - (value.length - (end - at))));
     if (!text) return { done: true, full: true, name: el.name || el.id || el.tagName.toLowerCase() };
     if (!span || span.el !== el || span.start + span.text.length !== at) {

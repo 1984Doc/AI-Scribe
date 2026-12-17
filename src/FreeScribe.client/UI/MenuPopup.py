@@ -24,6 +24,11 @@ class MenuPopup(tk.Toplevel):
 
     def __init__(self, owner, source, x, y, on_close=None, on_move=None, parent_popup=None):
         super().__init__(owner)
+        # On Linux (X11/XWayland) a window shown before it is sized and drawn flashes its border
+        # colour, and stepping its opacity flickers: keep it hidden until it is built, and skip the fade.
+        self._linux = self.tk.call("tk", "windowingsystem") == "x11"
+        if self._linux:
+            self.withdraw()
         self.source = source
         self.on_close = on_close
         self.on_move = on_move
@@ -34,7 +39,8 @@ class MenuPopup(tk.Toplevel):
         self.overrideredirect(True)
         try:
             self.attributes("-topmost", True)
-            self.attributes("-alpha", 0.0)
+            if not self._linux:
+                self.attributes("-alpha", 0.0)
         except tk.TclError:
             pass
         self.rows = self._read_rows()
@@ -53,7 +59,11 @@ class MenuPopup(tk.Toplevel):
                              ("<Down>", lambda e: self._step(1)), ("<Return>", self._activate_hover),
                              ("<Left>", self._left), ("<Right>", self._right)):
             self.bind(key, handler)
-        self.after(10, self._fade_in)
+        if self._linux:
+            self.update_idletasks()
+            self.deiconify()
+        else:
+            self.after(10, self._fade_in)
         try:
             self.focus_force()
         except tk.TclError:
@@ -84,6 +94,13 @@ class MenuPopup(tk.Toplevel):
                 variable = self.source.entrycget(i, "variable")
                 try:
                     row["checked"] = self.source.getvar(variable) == self.source.entrycget(i, "value")
+                except tk.TclError:
+                    pass
+            elif kind == "checkbutton":
+                variable = self.source.entrycget(i, "variable")
+                try:
+                    value, on = self.source.getvar(variable), str(self.source.entrycget(i, "onvalue"))
+                    row["checked"] = str(value) == on or (on == "1" and value is True)
                 except tk.TclError:
                     pass
             if kind == "cascade":
@@ -127,7 +144,12 @@ class MenuPopup(tk.Toplevel):
             if active:
                 colour = Palette.PRIMARY_PRESSED if Theme.mode == "light" else Palette.TEXT
             middle = (top + bottom) // 2
-            if row["checked"]:
+            if row["checked"] and row["kind"] == "checkbutton":
+                x = Theme.px(20)          # a tick, drawn (fonts differ in whether they have one)
+                c.create_line(x - Theme.px(5), middle, x - Theme.px(1.5), middle + Theme.px(3.5),
+                              x + Theme.px(5), middle - Theme.px(4), width=max(2, Theme.px(2)),
+                              fill=Palette.PRIMARY if row["enabled"] else colour, capstyle="round", joinstyle="round")
+            elif row["checked"]:
                 c.create_text(Theme.px(20), middle, text="●", fill=Palette.PRIMARY if row["enabled"] else colour,
                               font=Theme.font("micro"))
             c.create_text(Theme.px(34), middle, text=row["label"], anchor="w", fill=colour, font=font)

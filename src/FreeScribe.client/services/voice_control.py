@@ -47,11 +47,13 @@ class VoiceControl:
     :param tidy: ``(text, done)``: ask the AI to tidy ``text``; call ``done(reply_or_None, problem)``
     :param fill_form: ``(payload, dictation_text, done)``: fill a web form; call ``done(values, labels, problems)``
     :param idle_seconds: stop listening when the page has not asked for the text for this long
+    :param tidy_allowed: ``() -> bool``: the AI tidy-up is offered (turned off in the Session menu)
     """
 
     def __init__(self, make_dictation: Callable[[], LiveDictation], mic_busy: Callable[[], str],
                  tidy: Callable[[str, Callable], None], fill_form: Callable[[dict, str, Callable], None],
-                 idle_seconds: float = IDLE_SECONDS, check_every: float = 1.0):
+                 idle_seconds: float = IDLE_SECONDS, check_every: float = 1.0,
+                 tidy_allowed: Callable[[], bool] = lambda: True):
         self.idle_seconds = idle_seconds
         self.on_dictated = None            # called once with the text when a dictation has ended
         self.check_every = check_every
@@ -59,6 +61,7 @@ class VoiceControl:
         self.mic_busy = mic_busy
         self.tidy = tidy
         self.fill_form = fill_form
+        self.tidy_allowed = tidy_allowed
         self._lock = threading.Lock()
         self._id = ""                                  # the newest dictation
         self._entries: Dict[str, dict] = {}            # id -> {"d", "tidy_wanted", "tidy", "seen"}
@@ -81,7 +84,7 @@ class VoiceControl:
     def dictate(self, payload: dict) -> dict:
         action = str(payload.get("action", ""))
         if action == "start":
-            return self._start(bool(payload.get("tidy")))
+            return self._start(bool(payload.get("tidy")) and self._tidy_on())
         if action == "poll":
             return self._poll(str(payload.get("id", "")), int(payload.get("since") or 0))
         if action in ("stop", "cancel"):
@@ -93,9 +96,12 @@ class VoiceControl:
                     d.cancel()
                     entry["tidy_wanted"] = False
                 else:
-                    d.stop()
+                    if payload.get("now"):      # dictation into the chart: off means off
+                        d.stop_now()
+                    else:                       # a form being described: the last words still count
+                        d.stop()
                     if "tidy" in payload:       # chosen when stopping ("Stop" or "Stop & tidy")
-                        entry["tidy_wanted"] = bool(payload.get("tidy"))
+                        entry["tidy_wanted"] = bool(payload.get("tidy")) and self._tidy_on()
                         entry["tidy"] = {"state": "wanted" if entry["tidy_wanted"] else "none"}
                     if entry["tidy_wanted"]:
                         threading.Thread(target=self._tidy_when_done, args=(entry, dictation_id), daemon=True).start()
@@ -120,7 +126,13 @@ class VoiceControl:
                                        "tidy": {"state": "wanted" if tidy else "none"}}
             self._forget_old()
             threading.Thread(target=self._watch, args=(self._id,), daemon=True, name="dictation-watch").start()
-            return {"id": self._id}
+            return {"id": self._id, "tidy_allowed": self._tidy_on()}
+
+    def _tidy_on(self) -> bool:
+        try:
+            return bool(self.tidy_allowed())
+        except Exception:
+            return True
 
     def _forget_old(self):
         """Keep the newest dictation and a few finished ones."""
@@ -159,6 +171,7 @@ class VoiceControl:
             "elapsed": round(d.elapsed, 1),
             "error": d.error,
             "tidy": dict(entry["tidy"]),
+            "tidy_allowed": self._tidy_on(),
         }
 
     def _tidy_when_done(self, entry: dict, dictation_id: str):

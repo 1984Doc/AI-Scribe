@@ -177,6 +177,11 @@ class MenuBar:
         self._add(menu, "record", "Start or stop transcribing", lambda: self._shortcut("record"))
         self._add(menu, "pause", "Pause or resume", lambda: self._shortcut("pause"))
         self._add(menu, "dictate", "Dictate at the cursor", lambda: self._shortcut("dictate"))
+        if self.has_action("set_dictation_tidy"):
+            self.dictation_tidy = tk.BooleanVar(value=self._dictation_tidy_on())
+            menu.add_checkbutton(label="Tidy dictation with AI (Chrome extension)", variable=self.dictation_tidy,
+                                 command=lambda: self.ws._act("set_dictation_tidy", self.dictation_tidy.get()))
+            self.entries["dictation_tidy"] = (menu, menu.index("end"))
         menu.add_separator()
         self._add(menu, "generate", "Create the note", ws._shortcut_generate, self._accel("Return" if not self.mac else "↩"))
 
@@ -184,6 +189,8 @@ class MenuBar:
     def _build_tools(self):
         ws = self.ws
         menu = self._menu("Tools", "tools")
+        if self.has_action("text_shortcuts"):
+            self._add(menu, "text_shortcuts", "Text shortcuts…", self._act("text_shortcuts"))
         if self.has_action("open_eform_mapper"):
             self._add(menu, "eform", "eForm mapper", self._act("open_eform_mapper"))
         if self.has_action("open_browser_extension"):
@@ -223,9 +230,17 @@ class MenuBar:
             pass
 
     # ---------------------------------------------------------------- refresh
+    def _dictation_tidy_on(self):
+        try:
+            return bool(self.ws.actions["dictation_tidy"]())
+        except Exception:
+            return True
+
     def refresh(self):
         """Bring the items that depend on the app's state up to date (runs just before a menu opens)."""
         ws = self.ws
+        if hasattr(self, "dictation_tidy"):
+            self.dictation_tidy.set(self._dictation_tidy_on())
         locked = bool(ws.locked)
         self._enable("new_session", not locked)
         if "upload" in self.entries:

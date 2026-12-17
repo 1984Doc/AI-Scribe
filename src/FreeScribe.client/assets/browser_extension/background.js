@@ -51,7 +51,9 @@ async function startRecording(tabId, choice) {
 /* ---------------------------------------------- requests from the floating panel */
 const panelActions = {
   async call(msg) {
-    return fsCall(msg.path, msg.body);
+    const data = await fsCall(msg.path, msg.body);
+    if (msg.path === "/api/status") fsSyncTextShortcuts(data).catch(() => {});
+    return data;
   },
   async record(msg, tab) {
     if (msg.action === "start") return { patient: await startRecording(tab.id, msg.choice) };
@@ -173,6 +175,7 @@ async function refreshBadge() {
   try {
     const status = await fsStatus();
     await fsShowBadge(status);
+    fsSyncTextShortcuts(status).catch(() => {});
     return status;
   } catch (_error) {
     await fsShowBadge(null);

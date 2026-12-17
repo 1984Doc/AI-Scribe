@@ -304,6 +304,7 @@ class Workspace:
         self.chat_panel = None
         self.records_chat = None         # the OSCAR records chat while the panel shows it (None: a visit's chat)
         self._ignored_words = set()      # words the clinician confirmed are right
+        self._ignored_details = set()    # (session id, text): note details the clinician confirmed are right
 
         from services import activity_log
         self._activity = activity_log
@@ -841,7 +842,8 @@ class Workspace:
         self.pages.grid_columnconfigure(0, weight=1)
 
         self.context = TextArea(self.pages, placeholder=CONTEXT_PLACEHOLDER, padx=32, comfortable=True,
-                                on_change=lambda value: self._update_field("context", value))
+                                on_change=lambda value: (self._update_field("context", value),
+                                                         self._schedule_drug_check(self.context)))
         self.transcript = TextArea(self.pages, placeholder=TRANSCRIPT_PLACEHOLDER, padx=32, comfortable=True,
                                    on_change=lambda value: (self._update_field("transcript", value),
                                                             self._schedule_drug_check(self.transcript)))
@@ -851,6 +853,7 @@ class Workspace:
                                                       self._schedule_drug_check(self.note)))
         for area in (self.transcript, self.note):
             area.on_flag_ignore = self._ignore_word
+        self.note.on_unsupported_ignore = self._ignore_unsupported
         self._pages = {"context": self.context, "transcript": self.transcript, "note": self.note}
         for page in self._pages.values():
             page.grid(row=0, column=0, sticky="nsew")
@@ -892,6 +895,8 @@ class Workspace:
                                        insertbackground=Palette.TEXT, highlightthickness=0, undo=True)
         self.capture_context.pack(fill="x")
         self.capture_context.bind("<<Modified>>", self._on_capture_context)
+        from UI import TextShortcuts
+        TextShortcuts.attach(self.capture_context)
         self._capture_job = None
 
         info = RoundedFrame(side, fill=bg, outline=Palette.BORDER, radius=14, padx=14, pady=12)
@@ -1125,6 +1130,11 @@ class Workspace:
             return None
         self.flush_edits()
         if self.current is not None and self.current.is_empty:
+            # Already on an empty session: bring its start screen back if it was put aside
+            # (Paste a transcript, Add context first or Dictate a note), as a fresh session shows it.
+            if self._start_dismissed == self.current.id:
+                self._start_dismissed = None
+                self._refresh_start_screen()
             self.title_entry.focus_set()
             return self.current
         self.store.prune_empty()
@@ -1282,14 +1292,42 @@ class Workspace:
 
     # ------------------------------------------------------------ drug names
     def check_drug_names(self, area=None):
-        """Underline words that look like a misheard drug name in ``area`` (default: every page)."""
+        """Underline words that look like a misheard drug name in ``area`` (default: every page), and in
+        the note and documents, details that the transcript and Context don't contain."""
         areas = [area] if area is not None else list(self._pages.values())
+        if area is self.transcript or area is self.context:
+            # What the note is checked against changed
+            areas += [page for page in self._pages.values() if page not in (self.transcript, self.context)]
         for page in areas:
             if page is self.context:
                 continue
             flags = self._act("find_drug_flags", page.get_text(), default=None)
-            if flags is not None:
-                page.set_flags([f for f in flags if f[2].lower() not in self._ignored_words])
+            details = None if page is self.transcript else self._unsupported_details(page)
+            if flags is None and details is None:
+                continue
+            flags = [f for f in flags or [] if f[2].lower() not in self._ignored_words]
+            for detail in details or []:
+                if not any(f[0] < detail[1] and detail[0] < f[1] for f in flags):
+                    flags.append(detail)
+            page.set_flags(sorted(flags, key=lambda f: f[0]))
+
+    def _unsupported_details(self, page):
+        """Details of ``page`` (the note or a document) that the transcript and Context don't contain."""
+        session = self.current
+        if session is None:
+            return None
+        found = self._act("find_note_flags", page.get_text(),
+                          [self.transcript.get_text(), self.context.get_text()], [(session.created or "")[:10]],
+                          default=None)
+        if found is None:
+            return None
+        return [(start, end, text, [why], "unsupported") for start, end, text, why in found
+                if (session.id, text.lower()) not in self._ignored_details]
+
+    def _ignore_unsupported(self, text):
+        if self.current is not None:
+            self._ignored_details.add((self.current.id, text.lower()))
+        self.check_drug_names()
 
     def _schedule_drug_check(self, area):
         """Check a page a moment after typing stops (live transcription arrives in many small pieces)."""
@@ -1967,6 +2005,7 @@ class Workspace:
         area._on_change = (lambda value, d=document, a=area: (self._update_document(d, value),
                                                               self._schedule_drug_check(a)))
         area.on_flag_ignore = self._ignore_word
+        area.on_unsupported_ignore = self._ignore_unsupported
         area.grid(row=0, column=0, sticky="nsew")
         area.set_text(document.text)
         area.set_readonly(self.locked)
@@ -2174,7 +2213,7 @@ class Workspace:
         if self.voice is None:
             return
         if self.voice.is_typing_into(self.ask_entry):
-            self.voice.stop()
+            self.voice.stop(wait_for_last_words=True)
             return
         if self.voice.active:
             self.toast("Stop dictating first", icon_name="info")

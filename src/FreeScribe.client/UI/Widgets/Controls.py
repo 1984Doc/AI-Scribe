@@ -688,11 +688,15 @@ class TextArea(tk.Frame):
         self.text.tag_configure("heading", font=Theme.font("medium", "semibold"), spacing1=Theme.px(8))
         # Words that look like a misheard drug name
         self.text.tag_configure("flag", underline=True, foreground=Palette.WARNING)
-        self.text.tag_bind("flag", "<Button-1>", self._on_flag_click)
-        self.text.tag_bind("flag", "<Enter>", lambda e: self.text.configure(cursor="hand2"))
-        self.text.tag_bind("flag", "<Leave>", lambda e: self.text.configure(cursor="xterm"))
+        # Details of an AI-written note that the transcript and Context don't contain (services/note_support.py)
+        self.text.tag_configure("unsupported", underline=True, background=Palette.WARNING_SOFT)
+        for tag in ("flag", "unsupported"):
+            self.text.tag_bind(tag, "<Button-1>", self._on_flag_click)
+            self.text.tag_bind(tag, "<Enter>", lambda e: self.text.configure(cursor="hand2"))
+            self.text.tag_bind(tag, "<Leave>", lambda e: self.text.configure(cursor="xterm"))
         self._flags = []
         self.on_flag_ignore = None
+        self.on_unsupported_ignore = None
         self._comfortable = comfortable or reading
         if self._comfortable:
             self.text.configure(font=font or Theme.font("large"), spacing1=Theme.px(2), spacing2=Theme.px(3),
@@ -713,6 +717,8 @@ class TextArea(tk.Frame):
 
         self.text.bind("<<Modified>>", self._on_modified)
         self.text.bind("<Configure>", self._on_text_configure)
+        from UI import TextShortcuts        # (imported here: it uses this module's Button)
+        TextShortcuts.attach(self.text, lambda: self._readonly)
         self._refresh_placeholder()
 
     # ------------------------------------------------------------ public API
@@ -851,18 +857,27 @@ class TextArea(tk.Frame):
         self.after(15, self._layout_section_buttons)
 
     def set_flags(self, flags):
-        """Underline ``flags`` - (start, end, word, suggestions) character ranges in the text."""
+        """Underline ``flags``: (start, end, word, suggestions) character ranges in the text for a misheard
+        drug name, or (start, end, text, [why], "unsupported") for a detail the visit does not contain."""
         self._flags = list(flags)
         self.text.tag_remove("flag", "1.0", "end")
-        for start, end, _word, _options in self._flags:
-            self.text.tag_add("flag", f"1.0+{start}c", f"1.0+{end}c")
+        self.text.tag_remove("unsupported", "1.0", "end")
+        for flag in self._flags:
+            tag = "unsupported" if len(flag) > 4 and flag[4] == "unsupported" else "flag"
+            self.text.tag_add(tag, f"1.0+{flag[0]}c", f"1.0+{flag[1]}c")
 
     def flags(self):
         return list(self._flags)
 
     def flag_items(self, number):
         """Menu items for flagged word ``number``: replace it with a suggestion, or leave it."""
-        start, end, word, options = self._flags[number]
+        start, end, word, options = self._flags[number][:4]
+        if len(self._flags[number]) > 4 and self._flags[number][4] == "unsupported":
+            return [{"label": options[0] if options else f"“{word}” is not in the transcript or Context",
+                     "header": True},
+                    {"label": "Check it against the visit before you sign", "header": True},
+                    None,
+                    {"label": f"“{word}” is right", "command": lambda w=word: self._ignore_unsupported(w)}]
         items = [{"label": f"“{word}” may be a misheard drug name", "header": True}]
         for option in options:
             items.append({"label": f"Change to {option}",
@@ -895,11 +910,15 @@ class TextArea(tk.Frame):
         if callable(self.on_flag_ignore):
             self.on_flag_ignore(word)
 
+    def _ignore_unsupported(self, text):
+        if callable(self.on_unsupported_ignore):
+            self.on_unsupported_ignore(text)
+
     def _on_flag_click(self, event):
         index = self.text.index(f"@{event.x},{event.y}")
         offset = len(self.text.get("1.0", index))
-        for number, (start, end, _word, _options) in enumerate(self._flags):
-            if start <= offset <= end:
+        for number, flag in enumerate(self._flags):
+            if flag[0] <= offset <= flag[1]:
                 popup_menu(self.text, self.flag_items(number), at=(event.x_root, event.y_root + Theme.px(8)))
                 return "break"
         return None

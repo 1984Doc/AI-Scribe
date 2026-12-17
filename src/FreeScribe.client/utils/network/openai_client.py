@@ -24,6 +24,14 @@ import tkinter as tk
 import time
 
 
+# Thinking models (e.g. gemma4, qwen3) count their hidden reasoning against max_tokens, so a long
+# visit could use the whole budget thinking and return an empty note. Ask them not to think; servers
+# that refuse the option are remembered and asked again without it.
+DEFAULT_MAX_TOKENS = 4000
+SKIP_THINKING = {"reasoning_effort": "none"}
+_hosts_without_skip_thinking = set()
+
+
 class OpenAIClient(BaseNetworkClient):
     """
     Client for communicating with OpenAI API endpoints.
@@ -157,7 +165,7 @@ class OpenAIClient(BaseNetworkClient):
                 return 'Error: Operation cancelled'
 
             # Send POST request to OpenAI chat endpoint
-            response_data = await self._send("chat/completions", payload)
+            response_data = await self._send_skipping_thinking("chat/completions", payload)
 
             # Check for cancellation after response
             if stop_event.is_set():
@@ -213,7 +221,7 @@ class OpenAIClient(BaseNetworkClient):
             if stop_event.is_set():
                 return 'Error: Operation cancelled'
 
-            response = await self._send("completions",payload)
+            response = await self._send_skipping_thinking("completions", payload)
             
             if stop_event.is_set():
                 return 'Error: Operation cancelled'
@@ -239,9 +247,13 @@ class OpenAIClient(BaseNetworkClient):
         # Set default values
         payload.update({
             "temperature": 0.7,
-            "max_tokens": 1000,
+            "max_tokens": DEFAULT_MAX_TOKENS,
             "top_p": 1.0
         })
+        if self.config.host not in _hosts_without_skip_thinking:
+            payload.update(SKIP_THINKING)
+        if options.get("reasoning_effort"):
+            payload["reasoning_effort"] = options["reasoning_effort"]
         
         # Handle stop parameter separately as it can be string or list
         if "stop" in options:
@@ -344,6 +356,18 @@ class OpenAIClient(BaseNetworkClient):
         response.raise_for_status()
         return response.json()
     
+    async def _send_skipping_thinking(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Send the request; if the server rejects the skip-thinking option, send it again without."""
+        try:
+            return await self._send(endpoint, payload)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (400, 422) or "reasoning_effort" not in payload:
+                raise
+            logger.info(f"Server rejected reasoning_effort ({e.response.status_code}); retrying without it")
+            _hosts_without_skip_thinking.add(self.config.host)
+            payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+            return await self._send(endpoint, payload)
+
     def _parse_response_data(self, response_data: Dict[str, Any]) -> str:
         """
         Parse the response data from OpenAI Chat API.
@@ -355,8 +379,15 @@ class OpenAIClient(BaseNetworkClient):
             str: The extracted message content or error message if parsing fails
         """
         try:
-            return response_data['choices'][0]['message']['content']
-        except (KeyError, IndexError) as e:
+            choice = response_data['choices'][0]
+            content = choice['message'].get('content') or ''
+            if not content.strip() and choice.get('finish_reason') == 'length':
+                return ('Error: The AI used its whole length limit before writing the note '
+                        '(thinking models spend part of it reasoning). Try again, or choose another model.')
+            if choice.get('finish_reason') == 'length':
+                logger.warning("AI reply hit the length limit; the note may be cut off")
+            return content
+        except (KeyError, IndexError, AttributeError, TypeError) as e:
             logger.error(f"Error parsing OpenAI response structure: {e}")
             return 'Error: Invalid response format from OpenAI API'
 

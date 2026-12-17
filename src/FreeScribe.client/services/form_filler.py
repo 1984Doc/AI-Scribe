@@ -1554,3 +1554,75 @@ def default_output_name(source_path: str, title: str = "") -> str:
     base = os.path.splitext(os.path.basename(source_path))[0]
     title = " ".join(re.sub(r'[\\/:*?"<>|]+', " ", title).split())
     return f"{base}{' - ' + title if title else ''} - filled.pdf"
+
+
+# ------------------------------------------------------------------ who the patient is
+# Fields about who the patient is. A small model fills these with a made-up person ("Doe, John M.", a
+# birth date, "M") when the visit doesn't say; such an answer is dropped and the field left for a person.
+_IDENTITY_LABEL = re.compile(
+    r"\bname\b|\bsurname\b|given names?|\binitials?\b|date of birth|birth ?date|\bd\.?\s?o\.?\s?b\b|\bborn\b"
+    r"|\bsex\b|\bgender\b|\bage\b", re.IGNORECASE)
+_BIRTH_LABEL = re.compile(r"date of birth|birth ?date|\bd\.?\s?o\.?\s?b\b|\bborn\b", re.IGNORECASE)
+_SEX_LABEL = re.compile(r"\bsex\b|\bgender\b", re.IGNORECASE)
+_AGE_LABEL = re.compile(r"\bage\b", re.IGNORECASE)
+_SEX_WORDS = re.compile(r"\b(?:male|female|man|woman|boy|girl|he|she|him|his|her|hers|mr|mrs|ms|miss|sex|gender"
+                        r"|non-binary|nonbinary)\b", re.IGNORECASE)
+_MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                       "nov", "dec"], 1)}
+_NAME_TITLES = {"dr", "mr", "mrs", "ms", "miss", "mx", "jr", "sr"}
+
+
+def _dates_in(text: str) -> set:
+    """(year, month, day) of every date written in ``text``; day/month order is read both ways."""
+    found = set()
+    for y, m, d in re.findall(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", text):
+        found.add((int(y), int(m), int(d)))
+    for a, b, y in re.findall(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})\b", text):
+        year = int(y) + (1900 if len(y) == 2 and int(y) > 30 else 2000 if len(y) == 2 else 0)
+        found.add((year, int(b), int(a)))
+        found.add((year, int(a), int(b)))
+    for month, d, y in re.findall(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b", text):
+        if month[:3].lower() in _MONTHS:
+            found.add((int(y), _MONTHS[month[:3].lower()], int(d)))
+    for d, month, y in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b", text):
+        if month[:3].lower() in _MONTHS:
+            found.add((int(y), _MONTHS[month[:3].lower()], int(d)))
+    return found
+
+
+def identity_unsupported(field_: FormField, value: str, source: str) -> bool:
+    """True when ``value`` for a field about who the patient is does not come from ``source``."""
+    value = (value or "").strip()
+    if not value or not _IDENTITY_LABEL.search(field_.label or ""):
+        return False
+    label = field_.label or ""
+    lowered = source.lower()
+    if "{{" in value or value.lower().strip(" :") == label.lower().strip(" :"):
+        return True                                  # a placeholder or the label itself
+    if _BIRTH_LABEL.search(label):
+        # The visit's own date is not the patient's birth date
+        own = re.sub(r"(?im)^date of visit:.*$", "", source)
+        dates = _dates_in(value)
+        if dates:
+            return not (dates & _dates_in(own))
+        return not all(n in re.findall(r"\d+", own) for n in re.findall(r"\d+", value))
+    if _SEX_LABEL.search(label):
+        return not _SEX_WORDS.search(source)
+    if _AGE_LABEL.search(label) and not re.search(r"\bname\b", label, re.IGNORECASE):
+        from services.note_support import source_numbers, _number_key
+        numbers = source_numbers(source)
+        return not all(_number_key(n) in numbers for n in re.findall(r"\d+(?:\.\d+)?", value))
+    # A name: every word of it is in the visit or the chart
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'\-]+", value) if w.lower().strip(".") not in _NAME_TITLES]
+    return any(not re.search(r"\b" + re.escape(w.lower()) + r"\b", lowered) for w in words)
+
+
+def drop_invented_identity(fields: Sequence[FormField], values: Dict[str, str], source: str) -> List[str]:
+    """Empties the answers about who the patient is that ``source`` (the visit and chart, before any AI
+    summary) does not contain; returns the labels of the fields emptied."""
+    emptied = []
+    for f in fields:
+        if identity_unsupported(f, values.get(f.name, ""), source):
+            values[f.name] = ""
+            emptied.append(f.label)
+    return emptied

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FreeScribe for OSCAR",
-  "version": "1.6.0",
+  "version": "1.6.4",
   "description": "Control FreeScribe during a visit, dictate into the chart and its forms, and put the finished note into OSCAR with one click, from a floating panel that also works in OSCAR's pop-up chart windows. Talks only to FreeScribe on this computer.",
   "icons": {
     "16": "icons/icon16.png",
