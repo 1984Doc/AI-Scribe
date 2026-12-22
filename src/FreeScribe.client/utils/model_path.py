@@ -43,7 +43,12 @@ def bundled_model_path() -> str:
     folder = _app_folder()
     if folder == ".":
         return f"./models/{BUNDLED_MODEL}"
-    return os.path.join(folder, "models", BUNDLED_MODEL)
+    beside_app = os.path.join(folder, "models", BUNDLED_MODEL)
+    if utils.system.is_linux() and not os.path.isfile(beside_app):
+        # The Linux package installs the app where users can't write (/opt): the model is
+        # downloaded on first start into the user's own folder (~/.local/share/FreeScribe/models)
+        return get_resource_path(filename=f"models/{BUNDLED_MODEL}")
+    return beside_app
 
 
 def local_model_path(setting: str):

@@ -45,8 +45,24 @@ def test_installed_app_finds_its_model_beside_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(model_path, "_in_shared_resources", lambda: False)
     monkeypatch.setattr(model_path.sys, "frozen", True, raising=False)
     monkeypatch.setattr(model_path.sys, "executable", str(tmp_path / "freescribe-client.exe"))
+    monkeypatch.setattr(model_path.utils.system, "is_linux", lambda: False)
     monkeypatch.chdir(tmp_path.parent)
     assert model_path.bundled_model_path() == str(tmp_path / "models" / "gemma-2-2b-it-Q8_0.gguf")
     (tmp_path / "models").mkdir()
     (tmp_path / "models" / "custom.gguf").write_bytes(b"x")
     assert model_path.local_model_path("models/custom.gguf") == (str(tmp_path / "models" / "custom.gguf"), False)
+
+
+def test_linux_package_uses_the_users_folder_unless_the_model_is_beside_the_app(tmp_path, monkeypatch):
+    app, home = tmp_path / "opt", tmp_path / "home"
+    app.mkdir()
+    monkeypatch.setattr(model_path, "_in_shared_resources", lambda: False)
+    monkeypatch.setattr(model_path.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(model_path.sys, "executable", str(app / "FreeScribe"))
+    monkeypatch.setattr(model_path.utils.system, "is_linux", lambda: True)
+    monkeypatch.setattr(model_path, "get_resource_path",
+                        lambda filename, shared=False: os.path.join(str(home), filename))
+    assert model_path.bundled_model_path() == str(home / "models" / "gemma-2-2b-it-Q8_0.gguf")
+    (app / "models").mkdir()
+    (app / "models" / "gemma-2-2b-it-Q8_0.gguf").write_bytes(b"x")       # the tarball keeps it beside the app
+    assert model_path.bundled_model_path() == str(app / "models" / "gemma-2-2b-it-Q8_0.gguf")
